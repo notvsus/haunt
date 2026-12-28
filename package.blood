@@ -1,0 +1,10 @@
+Package {
+    name: "haunt"
+    version: "0.1.0-alpha.1"
+    entry: "haunt.main"
+    toolchain: "0.0.25"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    ffi: Ffi {}
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

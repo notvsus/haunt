@@ -1,0 +1,34 @@
+/// The ledger as a file. This is the only file that knows the disk exists: it `needs { std.sys.Fs }`
+/// and `needs { std.sys.Env }`, and nothing else in the package does except `main.blood`.
+/// Tests swap both for `std.sys.MemFs` and `std.sys.Env.Test`, so the same code that writes your
+/// ledger writes a fake one in memory.
+namespace haunt
+
+/// `$HAUNT_DB` if set, else `$XDG_DATA_HOME/haunt/ledger.json`, else `~/.local/share/haunt/ledger.json`.
+pub fn ledger_path() -> str needs { std.sys.Env } fails { Usage } {
+    if std.sys.Env.var("HAUNT_DB") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Usage { msg: "no HOME and no HAUNT_DB; nowhere to keep the ledger" } }
+    if home.is_empty() { fail Usage { msg: "HOME is empty and HAUNT_DB is unset; nowhere to keep the ledger" } }
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let base = if base.is_empty() { "$home/.local/share" } else { base }
+    "$base/haunt/ledger.json"
+}
+
+/// Reads the ledger, or starts a fresh one when the file does not exist yet.
+pub fn load() -> Ledger needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.json.Bad, std.Malformed, Usage } {
+    let path = ledger_path()?
+    if !std.sys.Fs.exists(path)? { return new_ledger() }
+    let led = std.json.decode<Ledger>(std.sys.Fs.read_text(path)?)?
+    repair_ids(mut led)
+    led
+}
+
+/// Writes the ledger atomically: a crash mid-write leaves the old file intact.
+pub fn save(led: Ledger) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Usage } {
+    let path = ledger_path()?
+    let parent = std.path.parent(path) ?? "."
+    if !std.sys.Fs.exists(parent)? { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(led)))?
+}

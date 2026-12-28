@@ -1,0 +1,297 @@
+/// Terminal output as pure functions. A `Style` decides whether text is wrapped in ANSI escapes,
+/// and every renderer returns the finished screen as a `str`; `main` writes it. So the exact
+/// bytes you see are asserted in tests, with and without color.
+namespace haunt
+
+@derive(Copy)
+pub struct Style {
+    color: bool,
+}
+
+pub fn Style.plain() -> Style {
+    Style { color: false }
+}
+
+pub fn Style.ansi() -> Style {
+    Style { color: true }
+}
+
+priv fn wrap(code: str, t: str) -> str {
+    let out = ""
+    std.text.push_byte(mut out, 27)
+    out.push("[")
+    out.push(code)
+    out.push("m")
+    out.push(t)
+    std.text.push_byte(mut out, 27)
+    out.push("[0m")
+    out
+}
+
+pub fn Style.red(s: Style, t: str) -> str {
+    if s.color { wrap("31", t) } else { t.clone() }
+}
+
+pub fn Style.yellow(s: Style, t: str) -> str {
+    if s.color { wrap("33", t) } else { t.clone() }
+}
+
+pub fn Style.cyan(s: Style, t: str) -> str {
+    if s.color { wrap("36", t) } else { t.clone() }
+}
+
+pub fn Style.green(s: Style, t: str) -> str {
+    if s.color { wrap("32", t) } else { t.clone() }
+}
+
+pub fn Style.bold(s: Style, t: str) -> str {
+    if s.color { wrap("1", t) } else { t.clone() }
+}
+
+pub fn Style.dim(s: Style, t: str) -> str {
+    if s.color { wrap("2", t) } else { t.clone() }
+}
+
+/// Colors a whole bucket's worth of text.
+pub fn Style.bucket(s: Style, b: Bucket, t: str) -> str {
+    match b {
+        .Overdue => s.red(t),
+        .Today => s.yellow(t),
+        .Soon => s.cyan(t),
+        .Later => s.dim(t),
+    }
+}
+
+/// The screen is this wide when we can't ask the terminal.
+pub const WIDTH: u64 = 80
+
+pub fn bucket_marker(b: Bucket) -> str {
+    match b {
+        .Overdue => "✗",
+        .Today => "●",
+        .Soon => "○",
+        .Later => "·",
+    }
+}
+
+/// `  ✗ #3    apple-health   Title…                  2d 3h overdue`
+pub fn render_row(l: Loop, now_ns: i64, b: Bucket, style: Style) -> str {
+    let out = "  "
+    out.push(style.bucket(b, bucket_marker(b)))
+    out.push(" ")
+    out.push(style.dim(pad("#${l.id}", 5)))
+    out.push(" ")
+    out.push(style.dim(pad(truncate(tag_or_dash(l), 14), 15)))
+    out.push(" ")
+    out.push(pad(truncate(l.title, 36), 37))
+    out.push(" ")
+    let rel = relative(l.due_ns, now_ns)
+    let rl = char_len(rel)
+    if rl < 18 { out.push(std.text.repeat(" ", 18 - rl)) }
+    out.push(style.bucket(b, rel))
+    out
+}
+
+/// A section heading with dot leaders: `  OVERDUE ····································· 2`.
+priv fn push_section(mut out: str, b: Bucket, count: u64, style: Style) {
+    let name = bucket_name(b)
+    let cnt = "$count"
+    let dots: u64 = 78 - name.len() - cnt.len() - 2
+    out.push("\n")
+    out.push("  ")
+    out.push(style.bucket(b, style.bold(name)))
+    out.push(" ")
+    out.push(style.dim(std.text.repeat("·", dots)))
+    out.push(" ")
+    out.push(style.bucket(b, cnt))
+    out.push("\n")
+}
+
+/// Fourteen days as blocks. The first cell is everything due by tonight; then one cell per day,
+/// labeled by weekday, with height relative to the busiest day.
+pub fn render_histogram(bars: Vec<u64>, now_ns: i64, style: Style) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let glyphs: Vec<str> = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let max: u64 = 0
+    for n in bars {
+        if n > max { max = n }
+    }
+    let today = std.time.local(std.time.Timestamp { ns: now_ns })?.date
+    let labels = "  "
+    let blocks = "  "
+    for i in 0..bars.len() {
+        let n = bars[i]
+        let label = if i == 0 { "tod" } else { std.time.weekday_short(std.time.weekday(std.time.add_days(today, i.to_i64()))) }
+        labels.push(label)
+        labels.push(" ")
+        if n == 0 {
+            blocks.push(style.dim("· "))
+            continue
+        }
+        let level = (n - 1) * 8 / max
+        let level = if level > 7 { 7 } else { level }
+        let g = glyphs[level]
+        if i == 0 {
+            blocks.push(style.yellow("$g "))
+        } else {
+            blocks.push(style.cyan("$g "))
+        }
+    }
+    let out = ""
+    out.push(style.dim(labels))
+    out.push("\n")
+    out.push(blocks)
+    out
+}
+
+priv fn push_footer(mut out: str, led: Ledger, now_ns: i64, end_today: i64, within_ns: i64, all: bool, style: Style) {
+    let s = stats(led, now_ns, end_today)
+    out.push("\n")
+    out.push("  ")
+    out.push(style.dim("─".repeat(WIDTH - 4)))
+    out.push("\n  ")
+    out.push(style.dim("${s.open} open  ·  ${s.done} cleared"))
+    if s.snoozed > 0 { out.push(style.dim("  ·  ${s.snoozed} snoozed")) }
+    let later = if all { 0 } else { later_count(led, now_ns + within_ns) }
+    if later > 0 { out.push(style.dim("  ·  $later later than ${format_duration(within_ns)}")) }
+    out.push("\n  ")
+    out.push(style.dim("haunt done <id>  ·  haunt snooze <id> <dur>  ·  haunt list"))
+    out.push("\n")
+}
+
+priv fn later_count(led: Ledger, horizon: i64) -> u64 {
+    let n: u64 = 0
+    for l in led.loops {
+        if is_open(l) && l.due_ns > horizon { n += 1 }
+    }
+    n
+}
+
+priv fn next_due(led: Ledger, now_ns: i64) -> Option<Loop> {
+    let best: Option<Loop> = .None
+    for l in led.loops {
+        if !is_open(l) { continue }
+        if best is .Some(b) {
+            if l.due_ns < b.due_ns { best = .Some(l.clone()) }
+        } else {
+            best = .Some(l.clone())
+        }
+    }
+    best
+}
+
+priv fn count_in(rows: Vec<Loop>, now_ns: i64, end_today: i64, b: Bucket) -> u64 {
+    let n: u64 = 0
+    for l in rows {
+        if bucket_of(l.due_ns, now_ns, end_today) == b { n += 1 }
+    }
+    n
+}
+
+/// The `haunt due` screen: header, two-week histogram, one section per bucket, footer.
+pub fn render_due(led: Ledger, rows: Vec<Loop>, now_ns: i64, within_ns: i64, all: bool, style: Style) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let end_today = end_of_today(now_ns)?
+    let s = stats(led, now_ns, end_today)
+    let out = ""
+    out.push(style.bold("haunt"))
+    out.push("  ")
+    out.push(style.bold("${rows.len()} due"))
+    if s.overdue > 0 { out.push(style.red("  ${s.overdue} overdue")) }
+    out.push("  ")
+    out.push(style.dim(human_date(now_ns)?))
+    out.push("\n")
+    out.push("\n")
+    out.push(render_histogram(histogram(led, now_ns, end_today, 14), now_ns, style)?)
+    out.push("\n")
+    if rows.is_empty() {
+        out.push("\n")
+        out.push(style.dim("  nothing due within ${format_duration(within_ns)}."))
+        out.push("\n")
+        if next_due(led, now_ns) is .Some(l) {
+            out.push(style.dim("  next is ${truncate(l.title, 50)} in ${format_duration(l.due_ns - now_ns)}."))
+            out.push("\n")
+        }
+        push_footer(mut out, led, now_ns, end_today, within_ns, all, style)
+        return out
+    }
+    let buckets: Vec<Bucket> = [.Overdue, .Today, .Soon, .Later]
+    for b in buckets {
+        if count_in(rows, now_ns, end_today, b) == 0 { continue }
+        push_section(mut out, b, count_in(rows, now_ns, end_today, b), style)
+        for l in rows {
+            if bucket_of(l.due_ns, now_ns, end_today) == b {
+                out.push(render_row(l, now_ns, b, style))
+                out.push("\n")
+            }
+        }
+    }
+    push_footer(mut out, led, now_ns, end_today, within_ns, all, style)
+    out
+}
+
+/// `haunt list`: every loop in urgency order, done ones at the end in green.
+pub fn render_list(led: Ledger, now_ns: i64, tag: str, with_done: bool, style: Style) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let end_today = end_of_today(now_ns)?
+    let out = ""
+    let s = stats(led, now_ns, end_today)
+    out.push(style.bold("all loops"))
+    out.push(style.dim("  ${s.open} open  ·  ${s.done} cleared"))
+    if !tag.is_empty() { out.push(style.dim("  ·  tag $tag")) }
+    out.push("\n")
+    let shown: u64 = 0
+    for l in open_loops(led) {
+        if !tag.is_empty() && l.tag != tag { continue }
+        shown += 1
+        out.push(render_row(l, now_ns, bucket_of(l.due_ns, now_ns, end_today), style))
+        out.push("\n")
+    }
+    if with_done {
+        for l in led.loops {
+            if is_open(l) { continue }
+            if !tag.is_empty() && l.tag != tag { continue }
+            shown += 1
+            out.push("  ")
+            out.push(style.green("✓"))
+            out.push(" ")
+            out.push(style.dim(pad("#${l.id}", 5)))
+            out.push(" ")
+            out.push(style.dim(pad(truncate(tag_or_dash(l), 14), 15)))
+            out.push(" ")
+            out.push(style.dim(truncate(l.title, 60)))
+            out.push("\n")
+        }
+    }
+    if shown == 0 { out.push(style.dim("  no loops\n")) }
+    out
+}
+
+/// `haunt stats`: counts, then a bar per tag.
+pub fn render_stats(s: Stats, style: Style) -> str {
+    let out = ""
+    out.push("  ")
+    out.push(style.bold("${s.open} open"))
+    out.push("   ")
+    out.push(style.red("${s.overdue} overdue"))
+    out.push("   ")
+    out.push(style.yellow("${s.due_today} today"))
+    out.push("   ")
+    out.push(style.cyan("${s.due_week} this week"))
+    out.push("\n")
+    out.push(style.dim("  ${s.done} cleared  ·  ${s.cleared_7d} in the last 7 days  ·  ${s.snoozed} snoozed"))
+    out.push("\n")
+    if s.tags.is_empty() { return out }
+    out.push("\n")
+    out.push(style.dim("  by tag"))
+    out.push("\n")
+    let max: u64 = 1
+    for t in s.tags {
+        if t.open > max { max = t.open }
+    }
+    for t in s.tags {
+        out.push("  ")
+        out.push(pad(truncate(t.tag, 18), 19))
+        out.push(pad("${t.open}", 4))
+        out.push(style.cyan(std.text.repeat("█", t.open * 24 / max)))
+        out.push("\n")
+    }
+    out
+}

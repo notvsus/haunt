@@ -1,0 +1,93 @@
+namespace haunt
+
+test "no arguments is help" {
+    assert parse([])? == .Help
+}
+
+test "due defaults to a week" {
+    assert parse(["due"])? == .Due { within_ns: 7 * DAY, all: false, tag: "", json: false, quiet: false, color: .Auto }
+}
+
+test "due takes --all, --within, --tag, --json, -q in both spellings" {
+    let want: Command = .Due { within_ns: 2 * DAY, all: false, tag: "home", json: true, quiet: true, color: .Never }
+    assert parse(["due", "--within", "2d", "--tag", "home", "--json", "-q", "--no-color"])? == want
+    assert parse(["--color=never", "due", "--within=2d", "--tag=home", "--json", "--quiet"])? == want
+    assert parse(["--color", "never", "next", "--within=48h", "--tag=home", "--json", "-q"])? == want
+    assert parse(["due", "--all"])? == .Due { within_ns: 7 * DAY, all: true, tag: "", json: false, quiet: false, color: .Auto }
+}
+
+test "add takes a title, --in or --on, --tag and --note" {
+    assert parse(["add", "Check taxes", "--in", "3d", "--tag", "taxes", "--note", "deadline"])? == .Add { title: "Check taxes", tag: "taxes", note: "deadline", source: "", in_ns: 3 * DAY, on: Option.None }
+    assert parse(["add", "Testing", "--on=tomorrow", "--tag=admin"])? == .Add { title: "Testing", tag: "admin", note: "", source: "", in_ns: DAY, on: Option.Some("tomorrow") }
+    assert parse(["add", "Default"])? == .Add { title: "Default", tag: "", note: "", source: "", in_ns: DAY, on: Option.None }
+}
+
+test "add rejects two bare words, unknown flags and --in with --on" {
+    let bad = try {
+        let _ = parse(["add", "a", "b"])?
+        false
+    } catch {
+        Usage { msg } => msg.contains("quote"),
+    }
+    assert bad
+    let bad2 = try {
+        let _ = parse(["add", "x", "--bogus"])?
+        false
+    } catch {
+        Usage { .. } => true,
+    }
+    assert bad2
+    let bad3 = try {
+        let _ = parse(["add", "x", "--in", "1d", "--on", "today"])?
+        false
+    } catch {
+        Usage { msg } => msg.contains("not both"),
+    }
+    assert bad3
+}
+
+test "done, undo, snooze, rm take ids and durations" {
+    assert parse(["done", "1", "2"])? == .Done { ids: ["1", "2"] }
+    assert parse(["resolve", "a"])? == .Done { ids: ["a"] }
+    assert parse(["undo", "3"])? == .Undo { id: "3" }
+    assert parse(["snooze", "3", "2d"])? == .Snooze { id: "3", by_ns: 2 * DAY }
+    assert parse(["rm", "1", "2", "3"])? == .Remove { ids: ["1", "2", "3"] }
+    assert parse(["done", "1", "1", "a"])? == .Done { ids: ["1", "a"] }
+    let no_ids = try {
+        let _ = parse(["done"])?
+        false
+    } catch {
+        Usage { .. } => true,
+    }
+    assert no_ids
+}
+
+test "list, import, stats, path, help, version" {
+    assert parse(["list"])? == .List { tag: "", with_done: false, color: .Auto }
+    assert parse(["ls", "--done", "--tag", "taxes"])? == .List { tag: "taxes", with_done: true, color: .Auto }
+    assert parse(["import", "notes.md"])? == .Import { file: "notes.md", under: "unresolved", tag: "", in_ns: DAY, dry_run: false }
+    assert parse(["import", "n.md", "--under", "Open", "--tag", "x", "--in", "2d", "--dry-run"])? == .Import { file: "n.md", under: "Open", tag: "x", in_ns: 2 * DAY, dry_run: true }
+    assert parse(["stats"])? == .Stats { json: false, color: .Auto }
+    assert parse(["stats", "--json", "--color=always"])? == .Stats { json: true, color: .Always }
+    assert parse(["path"])? == .Path
+    assert parse(["help"])? == .Help
+    assert parse(["-h"])? == .Help
+    assert parse(["--version"])? == .Version
+}
+
+test "unknown commands and bad colors are usage errors" {
+    let bad = try {
+        let _ = parse(["frobnicate"])?
+        ""
+    } catch {
+        Usage { msg } => msg,
+    }
+    assert bad.contains("unknown command")
+    let bad2 = try {
+        let _ = parse(["due", "--color=sometimes"])?
+        ""
+    } catch {
+        Usage { msg } => msg,
+    }
+    assert bad2.contains("auto, always or never")
+}

@@ -1,0 +1,269 @@
+/// Command-line grammar, parsed into a value. Pure: `main` turns it into effects.
+namespace haunt
+
+@derive(Copy, std.Eq)
+pub enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+@derive(std.Eq)
+pub enum Command {
+    Due { within_ns: i64, all: bool, tag: str, json: bool, quiet: bool, color: Color },
+    Add { title: str, tag: str, note: str, source: str, in_ns: i64, on: Option<str> },
+    Done { ids: Vec<str> },
+    Undo { id: str },
+    Snooze { id: str, by_ns: i64 },
+    List { tag: str, with_done: bool, color: Color },
+    Remove { ids: Vec<str> },
+    Import { file: str, under: str, tag: str, in_ns: i64, dry_run: bool },
+    Stats { json: bool, color: Color },
+    Path,
+    Help,
+    Version,
+}
+
+pub const USAGE: str = """
+haunt · the open loops that haunt you
+
+USAGE
+  haunt                         live dashboard (needs a terminal)
+  haunt due [FLAGS]             what to recheck now
+  haunt add TITLE [--in DUR | --on DATE] [--tag T] [--note N]
+  haunt done ID...              mark loops resolved
+  haunt undo ID                 reopen a loop
+  haunt snooze ID DUR           look again in DUR
+  haunt rm ID...                delete loops
+  haunt list [--tag T] [--done] everything
+  haunt import FILE [--under TEXT] [--tag T] [--in DUR]
+                                bullets under a markdown heading become loops
+  haunt stats [--json]          counts, and a bar per tag
+  haunt path                    where the ledger lives
+
+DUR  3d  12h  90m  2w  3d12h      DATE  2026-12-29 | today | tomorrow
+FLAG --within DUR --all --tag T --json -q   --color auto|always|never   (-- ends options)
+
+  HAUNT_DB   where the ledger lives
+             (default ~/.local/share/haunt/ledger.json)
+"""
+
+fn parse_color(s: str) -> Color fails { Usage } {
+    if s == "auto" { return .Auto }
+    if s == "always" { return .Always }
+    if s == "never" { return .Never }
+    fail Usage { msg: "--color takes auto, always or never, not '$s'" }
+}
+
+/// `haunt due` looks one week ahead by default.
+pub const DEFAULT_WITHIN: i64 = 7 * DAY
+
+/// `haunt add` makes loops due tomorrow by default.
+pub const DEFAULT_IN: i64 = DAY
+
+fn value(rest: Vec<str>, mut at: u64, flag: str) -> str fails { Usage } {
+    if at >= rest.len() { fail Usage { msg: "$flag needs a value" } }
+    let v = rest[at].clone()
+    at += 1
+    v
+}
+
+fn ids_after(rest: Vec<str>, at: u64, what: str) -> Vec<str> fails { Usage } {
+    let ids: Vec<str> = []
+    for i in at..rest.len() {
+        if rest[i].starts_with("-") && rest[i] != "-" { fail Usage { msg: "unknown option '${rest[i]}' after haunt $what" } }
+        let id = rest[i].clone()
+        if !ids.contains(id) { ids.push(id) }
+    }
+    if ids.is_empty() { fail Usage { msg: "haunt $what needs at least one id" } }
+    ids
+}
+
+pub fn parse(args: Vec<str>) -> Command fails { Usage } {
+    let rest: Vec<str> = []
+    let color: Color = .Auto
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--no-color" {
+            color = .Never
+            continue
+        }
+        if a == "--color" {
+            color = parse_color(value(args, mut i, "--color"))?
+            continue
+        }
+        if a.starts_with("--color=") {
+            color = parse_color(a[8..])?
+            continue
+        }
+        rest.push(a.clone())
+    }
+    if rest.is_empty() { return .Help }
+    let cmd = rest[0].clone()
+    let at: u64 = 1
+    if cmd == "due" || cmd == "next" {
+        let within_ns = DEFAULT_WITHIN
+        let all = false
+        let tag = ""
+        let json = false
+        let quiet = false
+        while at < rest.len() {
+            let a = rest[at].clone()
+            at += 1
+            if a == "--all" {
+                all = true
+            } else if a == "--json" {
+                json = true
+            } else if a == "-q" || a == "--quiet" {
+                quiet = true
+            } else if a == "--tag" {
+                tag = value(rest, mut at, "--tag")?
+            } else if a.starts_with("--tag=") {
+                tag = a[6..].clone()
+            } else if a == "--within" {
+                within_ns = parse_duration(value(rest, mut at, "--within"))?
+            } else if a.starts_with("--within=") {
+                within_ns = parse_duration(a[9..])?
+            } else {
+                fail Usage { msg: "unknown option '$a' for haunt due" }
+            }
+        }
+        return .Due { within_ns, all, tag, json, quiet, color }
+    }
+    if cmd == "add" {
+        let title = ""
+        let tag = ""
+        let note = ""
+        let source = ""
+        let in_ns: Option<i64> = .None
+        let on: Option<str> = .None
+        while at < rest.len() {
+            let a = rest[at].clone()
+            at += 1
+            if a == "--tag" {
+                tag = value(rest, mut at, "--tag")?
+            } else if a.starts_with("--tag=") {
+                tag = a[6..].clone()
+            } else if a == "--note" || a == "-n" {
+                note = value(rest, mut at, "--note")?
+            } else if a.starts_with("--note=") {
+                note = a[7..].clone()
+            } else if a == "--source" {
+                source = value(rest, mut at, "--source")?
+            } else if a.starts_with("--source=") {
+                source = a[9..].clone()
+            } else if a == "-i" || a == "--in" {
+                in_ns = .Some(parse_duration(value(rest, mut at, "--in"))?)
+            } else if a.starts_with("--in=") {
+                in_ns = .Some(parse_duration(a[5..])?)
+            } else if a == "--on" {
+                on = .Some(value(rest, mut at, "--on")?)
+            } else if a.starts_with("--on=") {
+                on = .Some(a[5..].clone())
+            } else if a.starts_with("-") && a != "-" {
+                fail Usage { msg: "unknown option '$a' for haunt add" }
+            } else if title.is_empty() {
+                title = a
+            } else {
+                fail Usage { msg: "unexpected '$a'; quote the whole title" }
+            }
+        }
+        if title.is_empty() { fail Usage { msg: "haunt add needs a title" } }
+        if on is .Some(_) && in_ns is .Some(_) { fail Usage { msg: "use --in or --on, not both" } }
+        return .Add { title, tag, note, source, in_ns: in_ns ?? DEFAULT_IN, on }
+    }
+    if cmd == "done" || cmd == "resolve" {
+        return .Done { ids: ids_after(rest, at, "done")? }
+    }
+    if cmd == "undo" || cmd == "reopen" {
+        let ids = ids_after(rest, at, "undo")?
+        if ids.len() != 1 { fail Usage { msg: "haunt undo takes exactly one id" } }
+        return .Undo { id: ids[0].clone() }
+    }
+    if cmd == "snooze" {
+        let id = value(rest, mut at, "snooze")?
+        let by = value(rest, mut at, "snooze")?
+        if at != rest.len() { fail Usage { msg: "haunt snooze takes an id and one duration" } }
+        return .Snooze { id, by_ns: parse_duration(by)? }
+    }
+    if cmd == "list" || cmd == "ls" {
+        let tag = ""
+        let with_done = false
+        while at < rest.len() {
+            let a = rest[at].clone()
+            at += 1
+            if a == "--done" || a == "-d" {
+                with_done = true
+            } else if a == "--tag" {
+                tag = value(rest, mut at, "--tag")?
+            } else if a.starts_with("--tag=") {
+                tag = a[6..].clone()
+            } else {
+                fail Usage { msg: "unknown option '$a' for haunt list" }
+            }
+        }
+        return .List { tag, with_done, color }
+    }
+    if cmd == "rm" || cmd == "remove" {
+        return .Remove { ids: ids_after(rest, at, "rm")? }
+    }
+    if cmd == "import" {
+        let file = ""
+        let under = "unresolved"
+        let tag = ""
+        let in_ns = DAY
+        let dry_run = false
+        while at < rest.len() {
+            let a = rest[at].clone()
+            at += 1
+            if a == "--dry-run" {
+                dry_run = true
+            } else if a == "--tag" {
+                tag = value(rest, mut at, "--tag")?
+            } else if a.starts_with("--tag=") {
+                tag = a[6..].clone()
+            } else if a == "--under" || a == "-u" {
+                under = value(rest, mut at, "--under")?
+            } else if a.starts_with("--under=") {
+                under = a[8..].clone()
+            } else if a == "--in" {
+                in_ns = parse_duration(value(rest, mut at, "--in"))?
+            } else if a.starts_with("--in=") {
+                in_ns = parse_duration(a[5..])?
+            } else if a.starts_with("-") && a != "-" {
+                fail Usage { msg: "unknown option '$a' for haunt import" }
+            } else if file.is_empty() {
+                file = a
+            } else {
+                fail Usage { msg: "unexpected '$a'; haunt import takes one file" }
+            }
+        }
+        if file.is_empty() { fail Usage { msg: "haunt import needs a markdown file" } }
+        return .Import { file, under, tag, in_ns, dry_run }
+    }
+    if cmd == "stats" || cmd == "status" {
+        let json = false
+        while at < rest.len() {
+            let a = rest[at].clone()
+            at += 1
+            if a == "--json" {
+                json = true
+            } else {
+                fail Usage { msg: "unknown option '$a' for haunt stats" }
+            }
+        }
+        return .Stats { json, color }
+    }
+    if cmd == "path" || cmd == "where" {
+        return .Path
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return .Help
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return .Version
+    }
+    fail Usage { msg: "unknown command '$cmd'" }
+}

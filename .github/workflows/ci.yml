@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION:-0.0.25}"
+          mkdir -p "$HOME/.blood" /tmp/blood-dl
+          cd /tmp/blood-dl
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          archive="blood-$ver-linux-x86_64.tar.gz"
+          curl -fsSL "$base/$archive" -o "$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "$archive" -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+        env:
+          BLOOD_VERSION: ${{ vars.BLOOD_VERSION }}
+
+      - name: Check, test, lint
+        run: |
+          blood --version
+          blood pkg lock
+          blood check
+          blood test
+          blood lint
+
+      - name: Build
+        run: blood build --release -o haunt
+
+      - name: Smoke
+        run: |
+          export HAUNT_DB="$RUNNER_TEMP/ledger.json"
+          ./haunt --version
+          ./haunt add "Garden sensors pairing" --in 2d --tag garden-sensors
+          ./haunt add "Deadline" --on tomorrow
+          ./haunt due --color=never
+          ./haunt due -q && exit 1 || test $? -eq 10
+          ./haunt done 1
+          ./haunt due --json | grep -c '"id"'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haunt-linux-x86_64
+          path: haunt
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: blood
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: haunt-linux-x86_64
+          path: dist
+      - run: chmod +x dist/haunt && cd dist && sha256sum haunt > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref, '-') }}
+          files: |
+            dist/haunt
+            dist/SHA256SUMS.txt
+
+  pages:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+      - id: deploy
+        uses: actions/deploy-pages@v4

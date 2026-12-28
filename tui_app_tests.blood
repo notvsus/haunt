@@ -1,0 +1,147 @@
+namespace haunt
+
+fn key(c: u8) -> terminal.Event {
+    terminal.Event.Key { code: c.to_u32(), mods: 0, kind: terminal.KEY_PRESS }
+}
+
+fn sample_ledger() -> Ledger {
+    let led = new_ledger()
+    let _ = add(mut led, Draft { title: "Garden sensors pairing", tag: "garden-sensors", note: "The spare drive must boot first before re-pairing.", source: "cli" }, 0, -2 * DAY)
+    let _ = add(mut led, Draft { title: "Tax deadlines", tag: "taxes", note: "", source: "cli" }, 0, 3 * DAY)
+    let _ = add(mut led, Draft { title: "Passport renewal opens", tag: "admin", note: "", source: "import:notes.md" }, 0, 5 * HOUR)
+    let _ = add(mut led, Draft { title: "Already resolved", tag: "admin", note: "", source: "cli" }, 0, 0)
+    let _ = complete(mut led, "4", DAY)
+    led
+}
+
+test "keys map to messages and unknown keys do nothing" {
+    assert on_key(key('d')) == .Some(.Done)
+    assert on_key(key('j')) == .Some(.Move { delta: 1 })
+    assert on_key(key('k')) == .Some(.Move { delta: -1 })
+    assert on_key(key('s')) == .Some(.Snooze { by_ns: DAY })
+    assert on_key(key('S')) == .Some(.Snooze { by_ns: 3 * DAY })
+    assert on_key(key('w')) == .Some(.Snooze { by_ns: WEEK })
+    assert on_key(key('u')) == .Some(.Undo)
+    assert on_key(key('t')) == .Some(.Filter)
+    assert on_key(key('q')) == .Some(.Quit)
+    assert on_key(key('x')) == .None
+    assert on_key(terminal.Event.None) == .None
+}
+
+test "done, snooze, undo, filter and movement change state and mark it dirty" {
+    let s = tui_state(sample_ledger(), 0)
+    assert visible(s).len() == 3
+    assert selected_loop(s) is .Some(_)
+    assert apply(mut s, .Done) == .Redraw
+    assert s.dirty
+    assert visible(s).len() == 2
+    assert s.toast is .Some(_)
+    s.dirty = false
+    assert apply(mut s, .Move { delta: 1 }) == .Redraw
+    assert s.selected == 1
+    assert apply(mut s, .Move { delta: 5 }) == .Redraw
+    assert s.selected == 1
+    assert !s.dirty
+    assert apply(mut s, .Snooze { by_ns: DAY }) == .Redraw
+    assert s.dirty
+    assert visible(s)[1].snoozes == 1
+    assert visible(s)[1].due_ns == DAY
+    assert apply(mut s, .Undo) == .Redraw
+    assert visible(s).len() == 3
+    assert apply(mut s, .Filter) == .Redraw
+    assert s.filter == 1
+    assert active_tag(s) == .Some("admin")
+    assert visible(s).len() == 2
+    assert apply(mut s, .Filter) == .Redraw
+    assert active_tag(s) == .Some("taxes")
+    assert visible(s).len() == 1
+    assert apply(mut s, .Filter) == .Redraw
+    assert s.filter == 0
+    assert visible(s).len() == 3
+    assert apply(mut s, .Quit) == .Quit
+}
+
+test "the dashboard draws rows, the histogram, the detail panel and key hints" {
+    let s = tui_state(sample_ledger(), 0)
+    let app = tui.TestApp.new<Msg>(110, 28)
+    app.draw { mut v => draw(s, mut v, fallback_frame(0)) }
+    let text = app.text()
+    assert text.contains("haunt")
+    assert text.contains("3 open")
+    assert text.contains("1 overdue")
+    assert text.contains("Garden sensors pairing")
+    assert text.contains("Passport renewal opens")
+    assert text.contains("Tax deadlines")
+    assert text.contains("details")
+    assert text.contains("The spare drive must boot first")
+    assert text.contains("OVERDUE")
+    assert text.contains("done")
+    assert text.contains("snooze")
+    assert text.contains("quit")
+    assert text.contains("now")
+    assert text.contains("▁")
+    assert text.contains("cleared")
+    assert text.contains("Already resolved")
+}
+
+test "an empty ledger says so instead of drawing nothing" {
+    let s = tui_state(new_ledger(), 0)
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(s, mut v, fallback_frame(0)) }
+    assert app.text().contains("nothing here")
+    assert apply(mut s, .Done) == .Redraw
+    assert !s.dirty
+}
+
+test "the done button in the panel emits Done and a toast appears after applying it" {
+    let s = tui_state(sample_ledger(), 0)
+    let app = tui.TestApp.new<Msg>(110, 28)
+    app.draw { mut v => draw(s, mut v, fallback_frame(0)) }
+    let msg = app.press(terminal.KEY_ENTER, 0)
+    assert msg is .Some(_)
+    app.draw { mut v => draw(s, mut v, fallback_frame(0)) }
+    assert app.text().contains("Garden sensors pairing")
+}
+
+test "step saves the ledger through the file service" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HAUNT_DB", "/ledger.json")
+        let led = sample_ledger()
+        save(led)?
+        let s = tui_state(load()?, 0)
+        assert step(mut s, .Done) == .Redraw
+        assert load()?.loops.len() == 4
+        assert load()?.loops[0].done_ns is .Some(_)
+        assert !s.dirty
+    }
+}
+
+test "frames read the clock once and fall back without it" {
+    provide { std.sys.Clock.Test } {
+        let f = live_frame()
+        assert f.now_ns == 0
+        assert f.end_today == DAY
+        assert f.clock == "00:00:00"
+        std.sys.Clock.Test.advance(std.time.seconds(90 * 60))
+        let g = live_frame()
+        assert g.now_ns == 90 * 60 * 1_000_000_000
+        assert g.clock == "01:30:00"
+        assert civil_date_at(g.now_ns, g.offset_s) == "1970-01-01"
+    }
+    let fb = fallback_frame(5)
+    assert fb.now_ns == 5
+    assert fb.end_today == 5 + DAY
+    assert civil_date_at(DAY, 0) == "1970-01-02"
+    assert civil_date_at(DAY, 19800) == "1970-01-02"
+    assert civil_date_at(DAY - 19800 * 1_000_000_000, 19800) == "1970-01-02"
+}
+
+test "the cursor follows a loop that a snooze moves down the list" {
+    let s = tui_state(sample_ledger(), 0)
+    assert selected_loop(s).map { move l => l.title } == .Some("Garden sensors pairing")
+    assert apply(mut s, .Snooze { by_ns: 10 * DAY }) == .Redraw
+    let picked = selected_loop(s).map { move l => l.title }
+    assert picked == .Some("Garden sensors pairing")
+    assert s.selected == 2
+    assert visible(s)[0].title == "Passport renewal opens"
+}

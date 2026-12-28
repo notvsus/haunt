@@ -1,0 +1,166 @@
+namespace haunt
+
+/// Collapses runs of spaces so assertions don't depend on column padding.
+fn squeeze(s: str) -> str {
+    let out = ""
+    let prev_space = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ' ' {
+            if !prev_space { out.push(" ") }
+            prev_space = true
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < s.len() && s.byte(j) >= 0x80 && s.byte(j) < 0xC0 { j += 1 }
+        out.push(s[i..j])
+        prev_space = false
+        i = j
+    }
+    out
+}
+
+/// Every command below runs through the real `run`, with the four host services replaced.
+test "end to end: add, due, done, undo, snooze, rm, list, stats with fake services" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HAUNT_DB", "/ledger.json")
+        assert run(parse(["add", "Garden sensors pairing", "--in", "1d", "--tag", "garden-sensors"])?, 0)? == 0
+        assert run(parse(["add", "Tax deadlines", "--in", "3d", "--tag", "taxes"])?, 0)? == 0
+        let added = std.sys.Stdio.Capture.stdout_text()?
+        assert added.contains("#1  Garden sensors pairing")
+        assert added.contains("due in 1d  ·  1970-01-02")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["due"])?, 0)? == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("haunt  2 due")
+        assert out.contains("TODAY")
+        assert out.contains("SOON")
+        assert !out.contains("OVERDUE")
+        assert squeeze(out).contains("● #1 garden-sensors Garden sensors pairing in 1d")
+        assert squeeze(out).contains("○ #2 taxes Tax deadlines in 3d")
+        assert out.contains("2 open")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["due", "-q"])?, 0)? == 10
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        assert run(parse(["done", "1"])?, 3600 * 1_000_000_000)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("✓ #1  Garden sensors pairing")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["due", "-q"])?, 3600 * 1_000_000_000)? == 10
+        assert run(parse(["done", "2"])?, 3600 * 1_000_000_000)? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["due", "-q"])?, 3600 * 1_000_000_000)? == 0
+        let quiet = std.sys.Stdio.Capture.stdout_text()?
+        assert quiet.is_empty()
+        assert run(parse(["done", "9"])?, 0)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no open loop #9")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(parse(["undo", "2"])?, 3600 * 1_000_000_000)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("↺ #2  Tax deadlines")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["snooze", "2", "2d"])?, 3600 * 1_000_000_000)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("snoozed 1×")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["list", "--done"])?, 3600 * 1_000_000_000)? == 0
+        let list = std.sys.Stdio.Capture.stdout_text()?
+        assert list.contains("1 open  ·  1 cleared")
+        assert list.contains("✓ #1")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["stats"])?, 3600 * 1_000_000_000)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1 open   0 overdue   0 today")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["rm", "1", "2"])?, 0)? == 0
+        assert load()?.loops.is_empty()
+    }
+}
+
+test "due --json is machine readable" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HAUNT_DB", "/ledger.json")
+        assert run(parse(["add", "Invoice #2042", "--on", "today", "--tag", "admin"])?, 0)? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["due", "--json"])?, 9 * HOUR)? == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let rep: DueReport = std.json.decode(out.trim())?
+        assert rep.count == 1
+        assert rep.rows[0].bucket == "OVERDUE"
+        assert rep.rows[0].overdue
+        assert rep.rows[0].due_ns == 9 * HOUR
+        assert rep.now_ns == 9 * HOUR
+    }
+}
+
+test "import reads a markdown file from the fake disk and skips repeats" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HAUNT_DB", "/ledger.json")
+        std.sys.write_text("/notes.md", "# Notes\n## Open questions\n- **Garden sensors:** Firmware was flashed on the 20th.\n- Tax deadlines\n")?
+        assert run(parse(["import", "/notes.md", "--under", "open"])?, 0)? == 0
+        let led = load()?
+        assert led.loops.len() == 2
+        assert led.loops[0].tag == "garden-sensors"
+        assert led.loops[0].note == "Firmware was flashed on the 20th."
+        assert led.loops[0].source == "import:/notes.md"
+        assert led.loops[1].tag == "tax-deadlines"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["import", "/notes.md", "--under", "open", "--dry-run"])?, 0)? == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("0 to add, 2 already open")
+        assert load()?.loops.len() == 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(parse(["import", "/notes.md", "--under", "nowhere"])?, 0)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no bullets")
+    }
+}
+
+test "a corrupted ledger fails with a message, not a crash" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HAUNT_DB", "/ledger.json")
+        std.sys.write_text("/ledger.json", "{not json")?
+        let bad = try {
+            let _ = load()?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+            Usage { .. } => false,
+        }
+        assert bad
+    }
+}
+
+test "renderers with and without color produce the same words" {
+    provide { std.sys.Clock.Test } {
+        let led = new_ledger()
+        let _ = add(mut led, Draft { title: "Overdue thing", tag: "x", note: "", source: "" }, 0, -DAY)
+        let _ = add(mut led, Draft { title: "Today thing", tag: "y", note: "", source: "" }, 0, HOUR)
+        let _ = add(mut led, Draft { title: "Far thing", tag: "", note: "", source: "" }, 0, 3 * DAY)
+        let rows = due(led, 0, 7 * DAY, "")
+        let plain = render_due(led, rows, 0, 7 * DAY, false, Style.plain())?
+        let color = render_due(led, rows, 0, 7 * DAY, false, Style.ansi())?
+        assert plain.contains("OVERDUE")
+        assert squeeze(plain).contains("✗ #1 x Overdue thing overdue 1d")
+        assert plain.contains("TODAY")
+        assert color.len() > plain.len()
+        assert !plain.contains("[31m")
+        assert color.contains("[31m")
+        assert color.contains("[33m")
+        assert color.contains("[36m")
+        let empty = render_due(new_ledger(), [], 0, 7 * DAY, false, Style.plain())?
+        assert empty.contains("0 due")
+        assert empty.contains("nothing due within 1w")
+        let list = render_list(led, 0, "", true, Style.plain())?
+        assert list.contains("3 open")
+        assert list.contains("Far thing")
+    }
+}
+
+test "style follows --color and the tty" {
+    provide { std.sys.Stdio.Capture } {
+        assert !style_for(.Auto).color
+        assert style_for(.Always).color
+        assert !style_for(.Never).color
+        std.sys.Stdio.Capture.set_tty(true)
+        assert style_for(.Auto).color
+    }
+}

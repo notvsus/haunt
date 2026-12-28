@@ -1,0 +1,382 @@
+/// The live dashboard: `haunt` with no arguments on a terminal.
+///
+/// Same discipline as the commands. `apply` is the only place dashboard state changes and uses no
+/// services, `draw` is a pure function of the state and a `Frame` (a snapshot of the clock), and
+/// the host is touched in exactly two functions: `live_frame` reads the clock and `step` saves.
+namespace haunt
+
+@derive(Copy, std.Eq)
+pub enum Msg {
+    Move { delta: i64 },
+    Done,
+    Undo,
+    Snooze { by_ns: i64 },
+    Filter,
+    Refresh,
+    Quit,
+}
+
+pub struct Toast {
+    text: str,
+    until_ns: i64,
+}
+
+pub struct TuiState {
+    led: Ledger,
+    now_ns: i64,
+    selected: u64,
+    /// 0 shows every tag; `i + 1` shows `filter_tags(led)[i]`.
+    filter: u64,
+    toast: Option<Toast>,
+    /// Set by `apply` when the ledger changed, so `step` knows to save.
+    dirty: bool,
+}
+
+/// Everything `draw` needs to know about the time, read once per frame.
+pub struct Frame {
+    now_ns: i64,
+    end_today: i64,
+    today: std.time.Date,
+    offset_s: i64,
+    clock: str,
+}
+
+pub fn tui_state(move led: Ledger, now_ns: i64) -> TuiState {
+    TuiState { led, now_ns, selected: 0, filter: 0, toast: .None, dirty: false }
+}
+
+/// Tags of open loops in urgency order.
+pub fn filter_tags(led: Ledger) -> Vec<str> {
+    let tags: Vec<str> = []
+    for l in open_loops(led) {
+        if l.tag.is_empty() { continue }
+        if !tags.contains(l.tag) { tags.push(l.tag.clone()) }
+    }
+    tags
+}
+
+pub fn active_tag(s: TuiState) -> Option<str> {
+    if s.filter == 0 { return .None }
+    let tags = filter_tags(s.led)
+    if s.filter > tags.len() { return .None }
+    .Some(tags[s.filter - 1].clone())
+}
+
+/// The rows on screen: open loops matching the filter, most urgent first.
+pub fn visible(s: TuiState) -> Vec<Loop> {
+    let tag = active_tag(s)
+    let out: Vec<Loop> = []
+    for l in open_loops(s.led) {
+        if tag is .Some(t) {
+            if l.tag != t { continue }
+        }
+        out.push(l.clone())
+    }
+    out
+}
+
+pub fn selected_loop(s: TuiState) -> Option<Loop> {
+    let rows = visible(s)
+    if rows.is_empty() { return .None }
+    let i = if s.selected >= rows.len() { rows.len() - 1 } else { s.selected }
+    .Some(rows[i].clone())
+}
+
+priv fn set_toast(mut s: TuiState, text: str) {
+    s.toast = .Some(Toast { text: text.clone(), until_ns: s.now_ns + 3 * SECOND })
+}
+
+priv fn clamp_selection(mut s: TuiState) {
+    let n = visible(s).len()
+    if n == 0 {
+        s.selected = 0
+        return
+    }
+    if s.selected >= n { s.selected = n - 1 }
+}
+
+/// Points the cursor at the loop with this id, or the nearest row when it is gone, so a loop
+/// stays selected when a snooze moves it down the list.
+priv fn reselect(mut s: TuiState, id: str) {
+    let rows = visible(s)
+    for i in 0..rows.len() {
+        if rows[i].id == id {
+            s.selected = i
+            return
+        }
+    }
+    clamp_selection(mut s)
+}
+
+/// The one place dashboard state changes. The caller saves when `dirty` is set.
+pub fn apply(mut s: TuiState, msg: Msg) -> tui.Action {
+    let keep = selected_loop(s).map { move l => l.id }
+    match msg {
+        .Quit => .Quit,
+        .Refresh => {
+            clamp_selection(mut s)
+            .Redraw
+        },
+        .Move { delta } => {
+            let n = visible(s).len()
+            if n > 0 {
+                let target = s.selected.to_i64() + delta
+                if target < 0 { target = 0 }
+                if target >= n.to_i64() { target = n.to_i64() - 1 }
+                s.selected = target.to_u64()
+            }
+            .Redraw
+        },
+        .Filter => {
+            s.filter += 1
+            if s.filter > filter_tags(s.led).len() { s.filter = 0 }
+            s.selected = 0
+            .Redraw
+        },
+        .Done => {
+            if selected_loop(s) is .Some(l) {
+                if complete(mut s.led, l.id, s.now_ns) is .Some(title) {
+                    s.dirty = true
+                    set_toast(mut s, "cleared   $title")
+                }
+            }
+            clamp_selection(mut s)
+            .Redraw
+        },
+        .Undo => {
+            if reopen_latest(mut s.led) is .Some(title) {
+                s.dirty = true
+                set_toast(mut s, "reopened   $title")
+            } else {
+                set_toast(mut s, "nothing to reopen")
+            }
+            .Redraw
+        },
+        .Snooze { by_ns } => {
+            if selected_loop(s) is .Some(l) {
+                if snooze(mut s.led, l.id, by_ns, s.now_ns) {
+                    s.dirty = true
+                    set_toast(mut s, "snoozed   ${l.title}   ·   ${relative(s.now_ns + by_ns, s.now_ns)}")
+                }
+            }
+            if keep is .Some(id) { reselect(mut s, id) }
+            .Redraw
+        },
+    }
+}
+
+/// Keys that do something. Anything else returns `.None`, which for Ctrl-C means a clean exit.
+pub fn on_key(ev: terminal.Event) -> Option<Msg> {
+    if ev.types('j') || ev.types(terminal.KEY_DOWN) { return .Some(.Move { delta: 1 }) }
+    if ev.types('k') || ev.types(terminal.KEY_UP) { return .Some(.Move { delta: -1 }) }
+    if ev.types('g') || ev.types(terminal.KEY_HOME) { return .Some(.Move { delta: -(1 << 40) }) }
+    if ev.types('G') || ev.types(terminal.KEY_END) { return .Some(.Move { delta: 1 << 40 }) }
+    if ev.types('d') || ev.types(terminal.KEY_ENTER) || ev.types(terminal.KEY_DELETE) { return .Some(.Done) }
+    if ev.types('u') || ev.types(terminal.KEY_BACKSPACE) { return .Some(.Undo) }
+    if ev.types('s') { return .Some(.Snooze { by_ns: DAY }) }
+    if ev.types('S') { return .Some(.Snooze { by_ns: 3 * DAY }) }
+    if ev.types('w') { return .Some(.Snooze { by_ns: WEEK }) }
+    if ev.types('t') { return .Some(.Filter) }
+    if ev.types('r') { return .Some(.Refresh) }
+    if ev.types('q') || ev.types(terminal.KEY_ESCAPE) { return .Some(.Quit) }
+    .None
+}
+
+/// Applies one message and saves if the ledger changed.
+pub fn step(mut s: TuiState, msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.now_ns = std.sys.Clock.wall().ns
+    let a = apply(mut s, msg)
+    if s.dirty {
+        s.dirty = false
+        if !persist(s) {
+            s.toast = .Some(Toast { text: "could not save the ledger", until_ns: s.now_ns + 5 * SECOND })
+        }
+    }
+    a
+}
+
+pub fn persist(s: TuiState) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ok = try {
+        save(s.led)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        Usage { .. } => false,
+    }
+    ok
+}
+
+/// The frame for right now, or a UTC-shaped one if the clock or zone can't be read.
+pub fn live_frame() -> Frame needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let f = try { frame(now)? } catch { std.sys.IoError { .. } => fallback_frame(now) }
+    f
+}
+
+pub fn frame(now_ns: i64) -> Frame needs { std.sys.Clock } fails { std.sys.IoError } {
+    let dt = std.time.local(std.time.Timestamp { ns: now_ns })?
+    let t = std.time.Timestamp { ns: now_ns }
+    Frame { now_ns, end_today: end_of_today(now_ns)?, today: dt.date, offset_s: std.sys.Clock.zone_offset(t)?, clock: clock_hms(now_ns)? }
+}
+
+/// 1970-01-01 at UTC: what the test clock looks like, and a safe default anywhere else.
+pub fn fallback_frame(now_ns: i64) -> Frame {
+    Frame { now_ns, end_today: now_ns + DAY, today: std.time.Date { year: 1970, month: 1, day: 1 }, offset_s: 0, clock: "00:00:00" }
+}
+
+priv fn bucket_ink(b: Bucket) -> ui.tokens.Ink {
+    match b {
+        .Overdue => .Danger,
+        .Today => .Warn,
+        .Soon => .Link,
+        .Later => .Faint,
+    }
+}
+
+/// Two rows: weekday labels over one block per day, height by how much is due.
+priv fn push_histogram(mut v: tui.View<Msg>, led: Ledger, f: Frame, faint: tui.Color, warn: tui.Color, accent: tui.Color) {
+    let glyphs: Vec<str> = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let bars = histogram(led, f.now_ns, f.end_today, 14)
+    let max: u64 = 0
+    for n in bars {
+        if n > max { max = n }
+    }
+    v.row(tui.Box { padding: tui.Insets.x(1) }) { mut v =>
+        for i in 0..bars.len() {
+            let n = bars[i]
+            let label = if i == 0 { "now" } else { std.time.weekday_short(std.time.weekday(std.time.add_days(f.today, i.to_i64()))) }
+            let block = if n == 0 { "  ·  " } else { "  ${glyphs[(n - 1) * 8 / max]}  " }
+            let color = if n == 0 { faint } else if i == 0 { warn } else { accent }
+            v.col(tui.Box {}) { mut v =>
+                v.text(" $label ", .{ foreground: faint })
+                v.text(block, .{ foreground: color })
+            }
+        }
+    }
+}
+
+/// The whole screen, from the state. Called again on every event and every second.
+pub fn draw(s: TuiState, mut v: tui.View<Msg>, f: Frame) {
+    let th = v.theme
+    let title_fg = tui.Theme.ink(th, ui.tokens.Ink.Title).foreground
+    let text_fg = tui.Theme.ink(th, ui.tokens.Ink.Text).foreground
+    let quiet = tui.Theme.ink(th, ui.tokens.Ink.Quiet).foreground
+    let faint = tui.Theme.ink(th, ui.tokens.Ink.Faint).foreground
+    let danger = tui.Theme.ink(th, ui.tokens.Ink.Danger).foreground
+    let warn = tui.Theme.ink(th, ui.tokens.Ink.Warn).foreground
+    let accent = tui.Theme.ink(th, ui.tokens.Ink.Accent).foreground
+    let ok = tui.Theme.ink(th, ui.tokens.Ink.Ok).foreground
+    let sel_bg = tui.Theme.tone(th, ui.tokens.Tone.Selected)
+    let plain_bg = tui.Color {}
+    let rows = visible(s)
+    let st = stats(s.led, f.now_ns, f.end_today)
+    let tag = active_tag(s)
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { width: .Fill, justify: .SpaceBetween, padding: tui.Insets.xy(1, 0) }) { mut v =>
+            v.row(tui.Box { gap: 2 }) { mut v =>
+                v.text("haunt", .{ bold: true, foreground: title_fg })
+                v.text("${st.open} open", .{ foreground: text_fg })
+                if st.overdue > 0 { v.text("${st.overdue} overdue", .{ foreground: danger, bold: true }) }
+                v.text("${st.due_today} today", .{ foreground: warn })
+                v.text("${st.due_week} this week", .{ foreground: accent })
+                if tag is .Some(t) { v.text("·  tag $t", .{ foreground: accent }) }
+            }
+            v.text("${f.clock}", .{ foreground: quiet })
+        }
+        push_histogram(mut v, s.led, f, faint, warn, accent)
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(1), clip: true }) { mut v =>
+                for i in 0..rows.len() {
+                    let l = rows[i]
+                    let sel = i == s.selected
+                    let b = bucket_of(l.due_ns, f.now_ns, f.end_today)
+                    let fg = tui.Theme.ink(th, bucket_ink(b)).foreground
+                    let bg = if sel { sel_bg } else { plain_bg }
+                    v.row(tui.Box { width: .Fill, background: bg, gap: 1 }) { mut v =>
+                        v.text(bucket_marker(b), .{ foreground: fg })
+                        v.text(pad("#${l.id}", 5), .{ foreground: faint })
+                        v.text(pad(truncate(tag_or_dash(l), 14), 15), .{ foreground: quiet })
+                        v.text(l.title, .{ width: .Fill, cut: .Right, bold: sel, foreground: text_fg })
+                        v.text(relative(l.due_ns, f.now_ns), .{ width: .Fixed { cells: 18 }, align: .End, foreground: fg })
+                    }
+                }
+                if rows.is_empty() {
+                    v.text("", .{})
+                    v.text("nothing here. enjoy it.", .{ foreground: faint })
+                    v.text("add one with:  haunt add \"...\" --in 3d --tag something", .{ foreground: faint })
+                }
+                let cleared = recently_cleared(s.led, 8)
+                if !cleared.is_empty() {
+                    v.text("", .{})
+                    v.text("cleared", .{ foreground: faint })
+                    for l in cleared {
+                        let ago = if l.done_ns is .Some(d) { format_duration(f.now_ns - d) } else { "" }
+                        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+                            v.text("✓", .{ foreground: ok })
+                            v.text(pad("#${l.id}", 5), .{ foreground: faint })
+                            v.text(pad(truncate(tag_or_dash(l), 14), 15), .{ foreground: faint })
+                            v.text(truncate(l.title, 34), .{ foreground: quiet })
+                            v.text("$ago ago", .{ foreground: faint })
+                        }
+                    }
+                }
+            }
+            tui.kit.panel(mut v, "detail", "details", tui.Box { width: .Fixed { cells: 40 }, height: .Fill }) { mut v =>
+                if selected_loop(s) is .Some(l) {
+                    let b = bucket_of(l.due_ns, f.now_ns, f.end_today)
+                    let fg = tui.Theme.ink(th, bucket_ink(b)).foreground
+                    v.text(truncate(l.title, 36), .{ bold: true, foreground: title_fg })
+                    v.row(tui.Box { gap: 1 }) { mut v =>
+                        v.text(bucket_name(b), .{ foreground: fg, bold: true })
+                        v.text("·", .{ foreground: faint })
+                        v.text(relative(l.due_ns, f.now_ns), .{ foreground: fg })
+                    }
+                    v.row(tui.Box { gap: 1 }) { mut v =>
+                        v.text("due", .{ foreground: faint })
+                        v.text(civil_date_at(l.due_ns, f.offset_s), .{ foreground: text_fg })
+                    }
+                    v.row(tui.Box { gap: 1 }) { mut v =>
+                        v.text("tag", .{ foreground: faint })
+                        v.text(tag_or_dash(l), .{ foreground: accent })
+                    }
+                    if !l.source.is_empty() {
+                        v.row(tui.Box { gap: 1 }) { mut v =>
+                            v.text("from", .{ foreground: faint })
+                            v.text(truncate(l.source, 30), .{ foreground: quiet })
+                        }
+                    }
+                    if l.snoozes > 0 {
+                        v.text("snoozed ${l.snoozes}×", .{ foreground: quiet })
+                    }
+                    if !l.note.is_empty() {
+                        v.text("", .{})
+                        v.text(l.note, .{ wrap: true, foreground: text_fg })
+                    }
+                    v.text("", .{})
+                    v.row(tui.Box { gap: 1 }) { mut v =>
+                        v.button("done", "d  done", .Done)
+                        v.button("day", "s  1d", .Snooze { by_ns: DAY })
+                        v.button("week", "w  1w", .Snooze { by_ns: WEEK })
+                        v.button("undo", "u  undo", .Undo)
+                    }
+                } else {
+                    v.text("no loop selected", .{ foreground: faint })
+                }
+            }
+        }
+        tui.kit.key_hints(mut v, "keys", [
+            tui.kit.KeyHint { key: "↑↓", label: "move" },
+            tui.kit.KeyHint { key: "d", label: "done" },
+            tui.kit.KeyHint { key: "u", label: "undo" },
+            tui.kit.KeyHint { key: "s/S/w", label: "snooze" },
+            tui.kit.KeyHint { key: "t", label: "filter" },
+            tui.kit.KeyHint { key: "r", label: "refresh" },
+            tui.kit.KeyHint { key: "q", label: "quit" },
+        ])
+        if s.toast is .Some(t) {
+            if f.now_ns < t.until_ns {
+                tui.kit.toast(mut v, "toast", tui.kit.ToastKind.Ok, t.text)
+            }
+        }
+    }
+}

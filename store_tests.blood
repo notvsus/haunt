@@ -1,0 +1,64 @@
+namespace haunt
+
+test "save and load round trip through the in-memory file system" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HAUNT_DB", "/haunt/ledger.json")
+        assert load()?.loops.is_empty()
+        let led = new_ledger()
+        let _ = add(mut led, Draft { title: "Garden sensors", tag: "garden-sensors", note: "sync unverified", source: "" }, 0, DAY)
+        save(led)?
+        let back = load()?
+        assert back.loops.len() == 1
+        assert back.loops[0].title == "Garden sensors"
+        assert back.loops[0].due_ns == DAY
+        assert back.next_id == 2
+    }
+}
+
+test "the ledger path comes from HAUNT_DB, else XDG, else HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/v")
+        assert ledger_path()? == "/home/v/.local/share/haunt/ledger.json"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xd")
+        assert ledger_path()? == "/xd/haunt/ledger.json"
+        std.sys.Env.Test.set("HAUNT_DB", "/tmp/h.json")
+        assert ledger_path()? == "/tmp/h.json"
+    }
+}
+
+test "the clock is an input: a loop becomes due when time passes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HAUNT_DB", "/ledger.json")
+        let led = new_ledger()
+        let _ = add(mut led, Draft { title: "Recheck the domain", tag: "home", note: "", source: "" }, 0, 2 * HOUR)
+        save(led)?
+        let now = std.sys.Clock.wall().ns
+        assert due(load()?, now, 0, "").len() == 0
+        std.sys.Clock.Test.advance(std.time.seconds(2 * 3600))
+        let later = std.sys.Clock.wall().ns
+        assert later - now == 2 * HOUR
+        assert due(load()?, later, 0, "").len() == 1
+        assert relative(2 * HOUR, later) == "now"
+    }
+}
+
+test "load repairs a ledger that was hand-edited to drop next_id" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HAUNT_DB", "/ledger.json")
+        std.sys.write_text("/ledger.json", "{\"version\":1,\"loops\":[{\"id\":\"1\",\"title\":\"a\",\"created_ns\":0,\"due_ns\":0},{\"id\":\"b\",\"title\":\"b\",\"created_ns\":0,\"due_ns\":0}]}")?
+        let led = load()?
+        assert led.next_id == 12
+        let id = add(mut led, Draft { title: "c", tag: "", note: "", source: "" }, 0, 0)
+        assert id == "c"
+    }
+}
+
+test "an empty HAUNT_DB or XDG_DATA_HOME counts as unset" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/v")
+        std.sys.Env.Test.set("HAUNT_DB", "")
+        assert ledger_path()? == "/home/v/.local/share/haunt/ledger.json"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        assert ledger_path()? == "/home/v/.local/share/haunt/ledger.json"
+    }
+}

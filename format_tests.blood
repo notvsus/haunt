@@ -1,0 +1,102 @@
+namespace haunt
+
+test "durations parse and format" {
+    assert parse_duration("3d")? == 3 * DAY
+    assert parse_duration("3d12h")? == 3 * DAY + 12 * HOUR
+    assert parse_duration(" 90m ")? == 90 * MINUTE
+    assert parse_duration("2w")? == 14 * DAY
+    assert parse_duration("45s")? == 45 * SECOND
+    assert parse_duration("0")? == 0
+    assert parse_duration("1h30m")? == 90 * MINUTE
+    assert parse_duration("3w 4d")? == 25 * DAY
+    assert parse_duration(" 1d  2h ")? == DAY + 2 * HOUR
+    assert format_duration(3 * DAY + 12 * HOUR) == "3d 12h"
+    assert format_duration(DAY) == "1d"
+    assert format_duration(25 * HOUR + 10 * MINUTE) == "1d 1h"
+    assert format_duration(61 * MINUTE) == "1h 1m"
+    assert format_duration(2 * WEEK + DAY) == "2w 1d"
+    assert format_duration(7 * SECOND) == "7s"
+    assert format_duration(0) == "0s"
+    assert format_duration(-5 * MINUTE) == "5m"
+}
+
+test "bad durations are usage errors, not traps" {
+    let ok = try {
+        let _ = parse_duration("abc")?
+        true
+    } catch {
+        Usage { .. } => false,
+    }
+    assert !ok
+    let ok2 = try {
+        let _ = parse_duration("5")?
+        true
+    } catch {
+        Usage { .. } => false,
+    }
+    assert !ok2
+    let ok3 = try {
+        let _ = parse_duration("5x")?
+        true
+    } catch {
+        Usage { .. } => false,
+    }
+    assert !ok3
+    let ok4 = try {
+        let _ = parse_duration("1h30")?
+        true
+    } catch {
+        Usage { .. } => false,
+    }
+    assert !ok4
+}
+
+test "relative time reads like a person" {
+    assert relative(0, 0) == "now"
+    assert relative(30 * SECOND, 0) == "in <1m"
+    assert relative(30 * SECOND, 60 * SECOND) == "now"
+    assert relative(90 * MINUTE, 0) == "in 1h 30m"
+    assert relative(-3 * DAY, 0) == "overdue 3d"
+}
+
+test "text width is counted in characters, not bytes" {
+    assert char_len("héllo") == 5
+    assert pad("ab", 4) == "ab  "
+    assert pad("abcdef", 4) == "abcdef"
+    assert truncate("a very long title here", 9) == "a very l…"
+    assert truncate("short", 9) == "short"
+    assert truncate("héllo wörld", 6) == "héllo…"
+    assert lower_ascii("MixED Case 123") == "mixed case 123"
+    assert contains_ignore_case("## Open questions (recheck)", "open questions")
+    assert !contains_ignore_case("## Resolved", "open questions")
+    assert find_sub("abcabc", "ca", 0) == .Some(2)
+    assert find_sub("abc", "z", 0) == .None
+    assert find_sub("abc", "abc", 0) == .Some(0)
+}
+
+test "formatting loses less than a day and is idempotent" (seed: u64, mut random: std.Tape) {
+    let d = random.pick(30)
+    let h = random.pick(24)
+    let m = random.pick(60)
+    let s = random.pick(60)
+    let ns = parse_duration("${d}d${h}h${m}m${s}s")?
+    assert ns == d.to_i64() * DAY + h.to_i64() * HOUR + m.to_i64() * MINUTE + s.to_i64() * SECOND
+    let back = parse_duration(format_duration(ns))?
+    assert back <= ns
+    assert ns - back < DAY
+    assert format_duration(back) == format_duration(ns)
+}
+
+test "due output is ordered for any ledger" (seed: u64, mut random: std.Tape) {
+    let led = new_ledger()
+    for _ in 0..random.pick(12) {
+        let offset = random.pick(20).to_i64() - 10
+        let _ = add(mut led, Draft { title: "loop", tag: "", note: "", source: "" }, 0, offset * DAY)
+    }
+    let rows = due(led, 0, 100 * DAY, "")
+    for i in 1..rows.len() {
+        assert rows[i - 1].due_ns <= rows[i].due_ns
+    }
+    let every = open_loops(led)
+    assert every.len() == rows.len()
+}

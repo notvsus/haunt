@@ -1,0 +1,35 @@
+name: Bug report
+description: Something trapped, rendered wrong or lost a loop.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: haunt version
+      description: Output of `haunt --version`
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: System and terminal
+      description: OS, CPU, terminal (Konsole, kitty, tmux, ...), `$TERM`
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command, its output, and what you expected. Paste escape-free text; `--color=never` helps.
+    validations:
+      required: true
+  - type: textarea
+    id: ledger
+    attributes:
+      label: Ledger excerpt
+      description: The loop(s) involved from `haunt list --done --color=never`. Remove anything private.
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: "`HAUNT_DB=/tmp/x.json haunt add ...` steps that reproduce it from an empty ledger."

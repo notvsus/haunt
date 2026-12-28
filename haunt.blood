@@ -1,0 +1,501 @@
+/// haunt: the open loops that haunt you.
+///
+/// A *loop* is something you promised to recheck: a pairing that might have broken, a deadline,
+/// a question nobody answered yet. `haunt due` answers one question, "what should I recheck
+/// now?", and nothing else.
+///
+/// This file is the pure core. Nothing here reads a file, a clock or a terminal; those live in
+/// `store.blood` and `main.blood` behind `needs { .. }`, so every function below is tested with
+/// plain values and no mocks.
+namespace haunt
+
+pub const VERSION: str = "0.1.0-alpha.1"
+
+/// One thing to recheck. Times are nanoseconds since the Unix epoch.
+@derive(std.Json)
+pub struct Loop {
+    /// Short base-36 id the user types: `haunt done 3`.
+    id: str,
+    title: str,
+    @std.Json(omit_empty: true)
+    tag: str = "",
+    /// Why it matters or what to check.
+    @std.Json(omit_empty: true)
+    note: str = "",
+    /// Where it came from: `cli` or `import:<file>`.
+    @std.Json(omit_empty: true)
+    source: str = "",
+    created_ns: i64,
+    /// When to look again. `due` sorts by this.
+    due_ns: i64,
+    /// How many times `haunt snooze` pushed it forward.
+    snoozes: u64 = 0,
+    /// Set once resolved. A done loop is never due again.
+    done_ns: Option<i64>,
+}
+
+/// The whole ledger, stored as one JSON document.
+@derive(std.Json)
+pub struct Ledger {
+    version: u64 = 1,
+    next_id: u64 = 1,
+    loops: Vec<Loop>,
+}
+
+/// Anything the user got wrong on the command line or in a value.
+pub struct Usage {
+    msg: str,
+}
+
+pub fn new_ledger() -> Ledger {
+    Ledger { loops: [] }
+}
+
+/// `id_str(1) == "1"`, `id_str(10) == "a"`, `id_str(36) == "10"`.
+pub fn id_str(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let rest = n
+    while rest > 0 {
+        let d = rest % 36
+        out.push(digits[d..d + 1])
+        rest /= 36
+    }
+    reverse_bytes(out)
+}
+
+priv fn reverse_bytes(s: str) -> str {
+    let out = ""
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+pub fn is_open(l: Loop) -> bool {
+    l.done_ns is .None
+}
+
+pub fn tag_or_dash(l: Loop) -> str {
+    if l.tag.is_empty() { "-" } else { l.tag.clone() }
+}
+
+pub fn find_index(led: Ledger, id: str) -> Option<u64> {
+    for i in 0..led.loops.len() {
+        if led.loops[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The text of a new loop before it has an id or a time.
+pub struct Draft {
+    title: str,
+    tag: str,
+    note: str,
+    source: str,
+}
+
+/// Records a new loop due at `due_ns` and returns its id.
+pub fn add(mut led: Ledger, draft: Draft, now_ns: i64, due_ns: i64) -> str {
+    let id = id_str(led.next_id)
+    led.next_id += 1
+    led.loops.push(Loop { id: id.clone(), title: draft.title.clone(), tag: draft.tag.clone(), note: draft.note.clone(), source: draft.source.clone(), created_ns: now_ns, due_ns, snoozes: 0, done_ns: .None })
+    id
+}
+
+/// Marks `id` done at `now_ns`. Returns its title, or `.None` if there is no open loop with that id.
+pub fn complete(mut led: Ledger, id: str, now_ns: i64) -> Option<str> {
+    let .Some(i) = find_index(led, id) else { return .None }
+    if !is_open(led.loops[i]) { return .None }
+    led.loops[i].done_ns = .Some(now_ns)
+    .Some(led.loops[i].title.clone())
+}
+
+/// Reopens the most recently completed loop. Returns its title, or `.None` when none is done.
+pub fn reopen_latest(mut led: Ledger) -> Option<str> {
+    let best: Option<u64> = .None
+    for i in 0..led.loops.len() {
+        if led.loops[i].done_ns is .Some(d) {
+            if best is .Some(b) {
+                if led.loops[b].done_ns is .Some(bd) {
+                    if d > bd { best = .Some(i) }
+                }
+            } else {
+                best = .Some(i)
+            }
+        }
+    }
+    let .Some(i) = best else { return .None }
+    led.loops[i].done_ns = .None
+    .Some(led.loops[i].title.clone())
+}
+
+/// Moves `id` to `now_ns + by_ns` and counts the snooze.
+pub fn snooze(mut led: Ledger, id: str, by_ns: i64, now_ns: i64) -> bool {
+    let .Some(i) = find_index(led, id) else { return false }
+    if !is_open(led.loops[i]) { return false }
+    led.loops[i].due_ns = now_ns + by_ns
+    led.loops[i].snoozes += 1
+    true
+}
+
+/// Deletes `id`, done or not. Returns whether it existed.
+pub fn remove(mut led: Ledger, id: str) -> bool {
+    let before = led.loops.len()
+    led.loops.retain { l => l.id != id }
+    led.loops.len() != before
+}
+
+/// Whether an open loop with exactly this title exists, so `import` can skip repeats.
+pub fn has_open_title(led: Ledger, title: str) -> bool {
+    for l in led.loops {
+        if is_open(l) && l.title == title { return true }
+    }
+    false
+}
+
+/// Most urgent first: by `due_ns`, then oldest first.
+pub fn by_urgency(a: Loop, b: Loop) -> Ordering {
+    match a.due_ns.cmp(b.due_ns) {
+        .Equal => a.created_ns.cmp(b.created_ns),
+        o => o,
+    }
+}
+
+/// Open loops due within `within_ns` of `now_ns` (matching `tag` when set), most urgent first.
+pub fn due(led: Ledger, now_ns: i64, within_ns: i64, tag: str) -> Vec<Loop> {
+    let out: Vec<Loop> = []
+    let horizon = now_ns + within_ns
+    for l in led.loops {
+        if !is_open(l) { continue }
+        if l.due_ns > horizon { continue }
+        if !tag.is_empty() && l.tag != tag { continue }
+        out.push(l.clone())
+    }
+    out.sort_by(by_urgency)
+    out
+}
+
+/// Every open loop, most urgent first.
+pub fn open_loops(led: Ledger) -> Vec<Loop> {
+    let out: Vec<Loop> = []
+    for l in led.loops {
+        if is_open(l) { out.push(l.clone()) }
+    }
+    out.sort_by(by_urgency)
+    out
+}
+
+/// The `n` most recently completed loops, newest first.
+pub fn recently_cleared(led: Ledger, n: u64) -> Vec<Loop> {
+    let out: Vec<Loop> = []
+    for l in led.loops {
+        if !is_open(l) { out.push(l.clone()) }
+    }
+    out.sort_by { a, b =>
+        match done_of(b).cmp(done_of(a)) {
+            .Equal => by_urgency(a, b),
+            o => o,
+        }
+    }
+    out.slice(0, std.num.min(out.len(), n))
+}
+
+priv fn done_of(l: Loop) -> i64 {
+    l.done_ns ?? 0
+}
+
+/// Where a loop sits relative to now. `due` groups by this.
+@derive(Copy, std.Eq)
+pub enum Bucket {
+    Overdue,
+    Today,
+    Soon,
+    Later,
+}
+
+pub fn bucket_of(due_ns: i64, now_ns: i64, end_of_today_ns: i64) -> Bucket {
+    if due_ns <= now_ns { return .Overdue }
+    if due_ns <= end_of_today_ns { return .Today }
+    if due_ns <= now_ns + 7 * DAY { return .Soon }
+    .Later
+}
+
+pub fn bucket_name(b: Bucket) -> str {
+    match b {
+        .Overdue => "OVERDUE",
+        .Today => "TODAY",
+        .Soon => "SOON",
+        .Later => "LATER",
+    }
+}
+
+/// One line of `haunt due --json`.
+@derive(std.Json)
+pub struct DueRow {
+    id: str,
+    title: str,
+    tag: str,
+    due_ns: i64,
+    bucket: str,
+    relative: str,
+    overdue: bool,
+}
+
+/// The whole `haunt due --json` document, for agents and scripts.
+@derive(std.Json)
+pub struct DueReport {
+    now_ns: i64,
+    within_ns: i64,
+    count: u64,
+    rows: Vec<DueRow>,
+}
+
+pub fn report(rows: Vec<Loop>, now_ns: i64, within_ns: i64, end_of_today_ns: i64) -> DueReport {
+    let r = DueReport { now_ns, within_ns, count: rows.len(), rows: [] }
+    for l in rows {
+        let b = bucket_of(l.due_ns, now_ns, end_of_today_ns)
+        r.rows.push(DueRow { id: l.id.clone(), title: l.title.clone(), tag: l.tag.clone(), due_ns: l.due_ns, bucket: bucket_name(b), relative: relative(l.due_ns, now_ns), overdue: b == .Overdue })
+    }
+    r
+}
+
+@derive(std.Json)
+pub struct TagCount {
+    tag: str,
+    open: u64,
+}
+
+@derive(std.Json)
+pub struct Stats {
+    open: u64,
+    overdue: u64,
+    due_today: u64,
+    due_week: u64,
+    done: u64,
+    cleared_7d: u64,
+    snoozed: u64,
+    tags: Vec<TagCount>,
+}
+
+pub fn stats(led: Ledger, now_ns: i64, end_of_today_ns: i64) -> Stats {
+    let s = Stats { open: 0, overdue: 0, due_today: 0, due_week: 0, done: 0, cleared_7d: 0, snoozed: 0, tags: [] }
+    for l in led.loops {
+        if !is_open(l) {
+            s.done += 1
+            if l.done_ns is .Some(d) {
+                if now_ns - d <= 7 * DAY { s.cleared_7d += 1 }
+            }
+            continue
+        }
+        s.open += 1
+        match bucket_of(l.due_ns, now_ns, end_of_today_ns) {
+            .Overdue => s.overdue += 1,
+            .Today => s.due_today += 1,
+            .Soon => s.due_week += 1,
+            .Later => {},
+        }
+        if l.snoozes > 0 { s.snoozed += 1 }
+        let key = tag_or_dash(l)
+        bump_tag(mut s.tags, key)
+    }
+    s.tags.sort_by { a, b =>
+        match b.open.cmp(a.open) {
+            .Equal => a.tag.cmp(b.tag),
+            o => o,
+        }
+    }
+    s
+}
+
+priv fn bump_tag(mut tags: Vec<TagCount>, tag: str) {
+    for i in 0..tags.len() {
+        if tags[i].tag == tag {
+            tags[i].open += 1
+            return
+        }
+    }
+    tags.push(TagCount { tag: tag.clone(), open: 1 })
+}
+
+/// How many open loops fall due on each of the `days` days starting at `now`.
+/// Index 0 is overdue-or-today, then one per coming day.
+pub fn histogram(led: Ledger, now_ns: i64, end_of_today_ns: i64, days: u64) -> Vec<u64> {
+    let bars: Vec<u64> = []
+    for _ in 0..days {
+        bars.push(0)
+    }
+    if days == 0 { return bars }
+    for l in led.loops {
+        if !is_open(l) { continue }
+        let day: u64 = 0
+        if l.due_ns > end_of_today_ns {
+            let after = l.due_ns - end_of_today_ns
+            day = 1 + (after / DAY).to_u64()
+        }
+        if day < days { bars[day] += 1 }
+    }
+    bars
+}
+
+/// One bullet pulled out of a markdown file by `haunt import`.
+pub struct Imported {
+    title: str,
+    note: str,
+}
+
+/// Bullets under headings whose text contains `under` (ASCII case-insensitive), until the next
+/// heading at the same or a higher level. `- **Title:** rest` splits into title and note.
+pub fn import_items(markdown: str, under: str) -> Vec<Imported> {
+    let out: Vec<Imported> = []
+    let level: u64 = 0
+    for line in markdown.lines() {
+        let t = line.trim()
+        if t.starts_with("#") {
+            let hashes = count_prefix(t, '#')
+            if level > 0 && hashes <= level { level = 0 }
+            if level == 0 && contains_ignore_case(t, under) { level = hashes }
+            continue
+        }
+        if level == 0 { continue }
+        if !(t.starts_with("- ") || t.starts_with("* ")) { continue }
+        let body = t[2..].trim()
+        if body.is_empty() { continue }
+        out.push(split_item(body))
+    }
+    out
+}
+
+/// `- **Router:** firmware was flashed` → `Router` / `firmware was flashed`.
+/// A short `Title: rest` splits too; anything else keeps the whole line as the title.
+pub fn split_item(body: str) -> Imported {
+    if body.starts_with("**") {
+        let .Some(end) = find_sub(body, "**", 2) else { return Imported { title: body.clone(), note: "" } }
+        let title = strip_colon_end(body[2..end].trim())
+        let rest = body[end + 2..].trim()
+        let rest = if rest.starts_with(":") { rest[1..].trim() } else { rest }
+        return Imported { title: title.clone(), note: rest.clone() }
+    }
+    let .Some(c) = find_sub(body, ": ", 0) else { return Imported { title: body.clone(), note: "" } }
+    if c <= 48 {
+        Imported { title: body[..c].trim().clone(), note: body[c + 2..].trim().clone() }
+    } else {
+        Imported { title: body.clone(), note: "" }
+    }
+}
+
+/// Byte offset of `sub` in `s` at or after `from`, or `.None`. Compares bytes, so it never
+/// lands inside a multi-byte character the way slicing at every offset would.
+pub fn find_sub(s: str, sub: str, from: u64) -> Option<u64> {
+    let n = sub.len()
+    if n == 0 { return .Some(from) }
+    if n > s.len() { return .None }
+    for i in from..=s.len() - n {
+        let hit = for k in 0..n {
+            if s.byte(i + k) != sub.byte(k) { break false }
+        } else {
+            true
+        }
+        if hit { return .Some(i) }
+    }
+    .None
+}
+
+/// The number a base-36 id stands for, or `.None` if it is not one.
+pub fn id_val(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64() + 10
+        } else {
+            return .None
+        }
+        v = v * 36 + d
+    }
+    .Some(v)
+}
+
+/// Hand-edited or merged ledgers can lack `next_id` or repeat ids. Raise `next_id` past every id
+/// so the next `add` cannot mint a duplicate.
+pub fn repair_ids(mut led: Ledger) {
+    let max = led.next_id
+    for l in led.loops {
+        if id_val(l.id) is .Some(v) {
+            if v >= max { max = v + 1 }
+        }
+    }
+    led.next_id = max
+}
+
+pub fn contains_ignore_case(hay: str, needle: str) -> bool {
+    lower_ascii(hay).contains(lower_ascii(needle))
+}
+
+/// Lowercases ASCII letters and copies every other character whole.
+pub fn lower_ascii(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_byte(mut out, c + 32)
+            i += 1
+        } else if c < 0x80 {
+            std.text.push_byte(mut out, c)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < s.len() && s.byte(j) >= 0x80 && s.byte(j) < 0xC0 { j += 1 }
+            out.push(s[i..j])
+            i = j
+        }
+    }
+    out
+}
+
+/// `Garden Sensors` → `garden-sensors`, `Tax Autumn 2027!` → `tax-autumn-2027`.
+pub fn slug(s: str) -> str {
+    let end = s.len()
+    while end > 0 && !is_alnum(s.byte(end - 1)) { end -= 1 }
+    let out = ""
+    let dash = false
+    for i in 0..end {
+        let c = s.byte(i)
+        if is_alnum(c) {
+            if c >= 'A' && c <= 'Z' {
+                std.text.push_byte(mut out, c + 32)
+            } else if c < 128 {
+                std.text.push_byte(mut out, c)
+            }
+            dash = false
+        } else if !dash && !out.is_empty() {
+            std.text.push_byte(mut out, '-')
+            dash = true
+        }
+    }
+    if out.is_empty() { "loop" } else { out }
+}
+
+/// `Router:` → `Router`, for titles closed as `**Title:**`.
+pub fn strip_colon_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == ':' || s.byte(end - 1) == ' ') { end -= 1 }
+    s[..end].clone()
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn count_prefix(s: str, b: u8) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == b { n += 1 }
+    n
+}

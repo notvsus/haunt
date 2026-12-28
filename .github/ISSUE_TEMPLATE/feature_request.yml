@@ -1,0 +1,23 @@
+name: Feature request
+description: A command, flag or key that would make haunt more useful.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you were trying to recheck or track, and what haunt made hard.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The command or key as you would type it, and what it should print.
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This can be done without the network or subprocesses (the package is capped to Clock, Env, Fs, Stdio).
+          required: true

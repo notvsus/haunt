@@ -1,0 +1,269 @@
+/// The program entry and the command handlers: the one place where the parsed `Command` meets
+/// the world. Each handler `needs` exactly the services it uses and `fails` with exactly what
+/// can go wrong, so `main`'s single `catch` turns every failure into a message and a status.
+namespace haunt
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        try {
+            dispatch()?
+        } catch {
+            Usage { msg } => {
+                std.sys.Stdio.eprintln("haunt: $msg")
+                std.sys.Stdio.eprintln("")
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("haunt: the ledger is not valid haunt JSON; fix it or delete it (haunt path prints where it is)")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("haunt: $kind at '$path'")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("haunt: a file is not valid UTF-8 text at byte $at")
+                1
+            },
+        }
+    }
+}
+
+/// No arguments on a terminal opens the live dashboard; otherwise the arguments name a command,
+/// and with no arguments on a pipe you get the `due` screen.
+pub fn dispatch() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let args = std.os.args()
+    if args.is_empty() {
+        if std.sys.Stdio.is_tty(1) { return tui_main() }
+        let cmd: Command = .Due { within_ns: DEFAULT_WITHIN, all: false, tag: "", json: false, quiet: false, color: .Auto }
+        return run(cmd, std.sys.Clock.wall().ns)?
+    }
+    run(parse(args)?, std.sys.Clock.wall().ns)?
+}
+
+/// The live dashboard over the real terminal. Every callback below is an inline closure so it can
+/// call the two functions that touch the host: `live_frame` and `step`.
+pub fn tui_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let led = try { load()? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("haunt: the ledger is not valid haunt JSON; fix it or delete it (haunt path prints where it is)")
+            return 1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("haunt: I/O error at '$path'")
+            return 1
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("haunt: malformed text at byte $at")
+            return 1
+        },
+        Usage { msg } => {
+            std.sys.Stdio.eprintln("haunt: $msg")
+            return 1
+        },
+    }
+    let config = tui.RunConfig { title: "haunt", tick_ms: 1000 }
+    let rt = tui.Runtime.new<Msg>(110, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let state = tui_state(led, std.sys.Clock.wall().ns)
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw(s, mut v, live_frame()) },
+        { mut s, move msg => step(mut s, msg) },
+        { mut s, ev, _ =>
+            match on_key(ev) {
+                .Some(msg) => step(mut s, msg),
+                .None => .None,
+            }
+        },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+/// Runs one command against the live services. Tests call this with the fake ones.
+pub fn run(cmd: Command, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    match cmd {
+        .Help => {
+            std.sys.Stdio.write_out(USAGE)?
+            0
+        },
+        .Version => {
+            std.sys.Stdio.write_out("haunt $VERSION\n")?
+            0
+        },
+        .Path => {
+            let p = ledger_path()?
+            std.sys.Stdio.write_out("$p\n")?
+            0
+        },
+        .Due { within_ns, all, tag, json, quiet, color } => cmd_due(within_ns, all, tag, json, quiet, color, now_ns)?,
+        .Add { title, tag, note, source, in_ns, on } => cmd_add(Draft { title: title.clone(), tag: tag.clone(), note: note.clone(), source: source.clone() }, in_ns, on, now_ns)?,
+        .Done { ids } => cmd_done(ids, now_ns)?,
+        .Undo { id } => cmd_undo(id, now_ns)?,
+        .Snooze { id, by_ns } => cmd_snooze(id, by_ns, now_ns)?,
+        .List { tag, with_done, color } => cmd_list(tag, with_done, color, now_ns)?,
+        .Remove { ids } => cmd_remove(ids)?,
+        .Import { file, under, tag, in_ns, dry_run } => cmd_import(file, under, tag, in_ns, dry_run, now_ns)?,
+        .Stats { json, color } => cmd_stats(json, color, now_ns)?,
+    }
+}
+
+/// Color when stdout is a terminal, unless told otherwise.
+pub fn style_for(c: Color) -> Style needs { std.sys.Stdio } {
+    if c == .Never { return Style.plain() }
+    if c == .Always { return Style.ansi() }
+    if std.sys.Stdio.is_tty(1) { Style.ansi() } else { Style.plain() }
+}
+
+/// Exit status of `haunt due -q` when something is due, so scripts can ask without parsing.
+pub const EXIT_DUE: u8 = 10
+
+priv fn cmd_due(within_ns: i64, all: bool, tag: str, json: bool, quiet: bool, color: Color, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    let horizon = if all { 1 << 62 } else { within_ns }
+    let rows = due(led, now_ns, horizon, tag)
+    if quiet {
+        if rows.len() > 0 { return EXIT_DUE }
+        return 0
+    }
+    let end_today = end_of_today(now_ns)?
+    if json {
+        std.sys.Stdio.write_out(std.json.format_pretty(std.json.encode(report(rows, now_ns, within_ns, end_today))))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out(render_due(led, rows, now_ns, within_ns, all, style_for(color)))?
+    0
+}
+
+priv fn cmd_add(draft: Draft, in_ns: i64, on: Option<str>, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    let due_ns = match on {
+        .Some(text) => local_morning(resolve_date(text, now_ns)?)?,
+        .None => now_ns + in_ns,
+    }
+    let id = add(mut led, draft, now_ns, due_ns)
+    save(led)?
+    std.sys.Stdio.write_out("✓ #$id  ${draft.title}\n    due ${relative(due_ns, now_ns)}  ·  ${civil_date(due_ns)?}\n")?
+    0
+}
+
+priv fn cmd_done(ids: Vec<str>, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    let changed = false
+    let missing: u64 = 0
+    for id in ids {
+        if complete(mut led, id, now_ns) is .Some(title) {
+            changed = true
+            std.sys.Stdio.write_out("✓ #$id  $title\n")?
+        } else {
+            missing += 1
+            std.sys.Stdio.eprintln("haunt: no open loop #$id")
+        }
+    }
+    if changed { save(led)? }
+    if missing > 0 { return 1 }
+    0
+}
+
+priv fn cmd_undo(id: str, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    let .Some(i) = find_index(led, id) else {
+        std.sys.Stdio.eprintln("haunt: no loop #$id")
+        return 1
+    }
+    if is_open(led.loops[i]) {
+        std.sys.Stdio.eprintln("haunt: #$id is already open")
+        return 1
+    }
+    led.loops[i].done_ns = .None
+    let title = led.loops[i].title.clone()
+    let due_ns = led.loops[i].due_ns
+    save(led)?
+    std.sys.Stdio.write_out("↺ #$id  $title  ·  ${relative(due_ns, now_ns)}\n")?
+    0
+}
+
+priv fn cmd_snooze(id: str, by_ns: i64, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    if !snooze(mut led, id, by_ns, now_ns) {
+        std.sys.Stdio.eprintln("haunt: no open loop #$id")
+        return 1
+    }
+    let .Some(i) = find_index(led, id) else { return 1 }
+    let title = led.loops[i].title.clone()
+    let due_ns = led.loops[i].due_ns
+    let n = led.loops[i].snoozes
+    save(led)?
+    std.sys.Stdio.write_out("⏳ #$id  $title  ·  ${relative(due_ns, now_ns)}  ·  snoozed $n×\n")?
+    0
+}
+
+priv fn cmd_list(tag: str, with_done: bool, color: Color, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    std.sys.Stdio.write_out(render_list(led, now_ns, tag, with_done, style_for(color)))?
+    0
+}
+
+priv fn cmd_remove(ids: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    let changed = false
+    let missing: u64 = 0
+    for id in ids {
+        if remove(mut led, id) {
+            changed = true
+            std.sys.Stdio.write_out("✕ #$id\n")?
+        } else {
+            missing += 1
+            std.sys.Stdio.eprintln("haunt: no loop #$id")
+        }
+    }
+    if changed { save(led)? }
+    if missing > 0 { return 1 }
+    0
+}
+
+priv fn cmd_import(file: str, under: str, tag: str, in_ns: i64, dry_run: bool, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let items = import_items(std.sys.Fs.read_text(file)?, under)
+    if items.is_empty() {
+        std.sys.Stdio.eprintln("haunt: no bullets under a heading containing '$under' in $file")
+        return 1
+    }
+    let led = load()?
+    let source = "import:$file"
+    let fixed_tag = tag.clone()
+    let added: u64 = 0
+    let skipped: u64 = 0
+    for item in items {
+        if has_open_title(led, item.title) {
+            skipped += 1
+            continue
+        }
+        let t = if tag.is_empty() { slug(item.title) } else { fixed_tag }
+        let id = add(mut led, Draft { title: item.title.clone(), tag: t, note: item.note.clone(), source: source.clone() }, now_ns, now_ns + in_ns)
+        added += 1
+        std.sys.Stdio.write_out("+ #$id  ${item.title}\n")?
+    }
+    if dry_run {
+        std.sys.Stdio.write_out("dry run: $added to add, $skipped already open; nothing written\n")?
+        return 0
+    }
+    save(led)?
+    std.sys.Stdio.write_out("imported $added from $file, $skipped already open\n")?
+    0
+}
+
+priv fn cmd_stats(json: bool, color: Color, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Usage, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let led = load()?
+    let s = stats(led, now_ns, end_of_today(now_ns)?)
+    if json {
+        std.sys.Stdio.write_out(std.json.format_pretty(std.json.encode(s)))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out(render_stats(s, style_for(color)))?
+    0
+}

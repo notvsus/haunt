@@ -1,0 +1,175 @@
+/// Durations, relative time, civil dates and text width. Pure except where a `needs { std.sys.Clock }`
+/// says otherwise: the clock is the only way to learn the local time zone.
+namespace haunt
+
+pub const SECOND: i64 = 1_000_000_000
+pub const MINUTE: i64 = 60 * SECOND
+pub const HOUR: i64 = 60 * MINUTE
+pub const DAY: i64 = 24 * HOUR
+pub const WEEK: i64 = 7 * DAY
+
+/// A hundred years. The longest duration accepted, so a horizon added to `now` cannot overflow.
+pub const MAX_NS: i64 = 100 * 365 * DAY
+
+/// Parses any run of number+unit (`3d12h`, `90m`, `2w`, `45s`) into nanoseconds.
+pub fn parse_duration(s: str) -> i64 fails { Usage } {
+    let text = s.trim()
+    if text == "0" { return 0 }
+    if text.is_empty() { fail Usage { msg: "empty duration; write something like 3d, 12h or 90m" } }
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if at == text.len() { break }
+        let start = at
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        if at == start { fail Usage { msg: "expected a number before '${text[at..]}' in duration '$s'" } }
+        if at - start > 15 { fail Usage { msg: "duration '$s' is absurdly long" } }
+        let n: i64 = 0
+        for i in start..at {
+            n = n * 10 + (text.byte(i) - '0').to_i64()
+        }
+        if at >= text.len() { fail Usage { msg: "duration '$s' ends in a number with no unit (use s, m, h, d or w)" } }
+        let unit = match text.byte(at) {
+            's' => SECOND,
+            'm' => MINUTE,
+            'h' => HOUR,
+            'd' => DAY,
+            'w' => WEEK,
+            _ => fail Usage { msg: "unknown unit '${text[at..at + 1]}' in duration '$s'" },
+        }
+        at += 1
+        if n > MAX_NS / unit { fail Usage { msg: "duration '$s' is longer than a hundred years" } }
+        total += n * unit
+        if total > MAX_NS { fail Usage { msg: "duration '$s' is longer than a hundred years" } }
+    }
+    total
+}
+
+/// At most two units: `25h 10m`, `3d 4h`, `2w 1d`, `45s`.
+pub fn format_duration(ns: i64) -> str {
+    let rest = if ns < 0 { -ns } else { ns }
+    let w = rest / WEEK
+    let d = rest % WEEK / DAY
+    let h = rest % DAY / HOUR
+    let m = rest % HOUR / MINUTE
+    let s = rest % MINUTE / SECOND
+    if w > 0 { return pair(w, "w", d, "d") }
+    if d > 0 { return pair(d, "d", h, "h") }
+    if h > 0 { return pair(h, "h", m, "m") }
+    if m > 0 { return pair(m, "m", s, "s") }
+    "${s}s"
+}
+
+priv fn pair(a: i64, sa: str, b: i64, sb: str) -> str {
+    if b > 0 { "${a}${sa} ${b}${sb}" } else { "${a}${sa}" }
+}
+
+/// `in 3d 4h`, `overdue 2d`, or `now`.
+pub fn relative(due_ns: i64, now_ns: i64) -> str {
+    let delta = due_ns - now_ns
+    if delta == 0 { return "now" }
+    if delta < 0 {
+        let late = now_ns - due_ns
+        if late < MINUTE { return "now" }
+        return "overdue ${format_duration(late)}"
+    }
+    if delta < MINUTE { return "in <1m" }
+    "in ${format_duration(delta)}"
+}
+
+/// Local midnight after `now_ns`. Everything due before it counts as TODAY.
+pub fn end_of_today(now_ns: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.time.Timestamp { ns: now_ns }
+    let today = std.time.local(t)?.date
+    let tomorrow = std.time.add_days(today, 1)
+    std.time.days_from_civil(tomorrow) * DAY - std.sys.Clock.zone_offset(t)? * SECOND
+}
+
+/// 09:00 local on `date`: `--on` loops come due in the morning. Dates before 1970 or after
+/// 2200 are refused: nanoseconds since the epoch cannot represent much more.
+pub fn local_morning(date: std.time.Date) -> i64 needs { std.sys.Clock } fails { std.sys.IoError, Usage } {
+    if date.year < 1970 || date.year > 2200 { fail Usage { msg: "--on takes a year between 1970 and 2200" } }
+    let utc = std.time.days_from_civil(date) * DAY + 9 * HOUR
+    let t = std.time.Timestamp { ns: utc }
+    utc - std.sys.Clock.zone_offset(t)? * SECOND
+}
+
+/// `2026-12-29`, `today` or `tomorrow`, resolved against `now_ns`.
+pub fn resolve_date(text: str, now_ns: i64) -> std.time.Date needs { std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let t = std.time.Timestamp { ns: now_ns }
+    let today = std.time.local(t)?.date
+    if text == "today" { return today }
+    if text == "tomorrow" { return std.time.add_days(today, 1) }
+    std.time.parse_date(text)?
+}
+
+/// `2026-12-29` in local time.
+pub fn civil_date(now_ns: i64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let dt = std.time.local(std.time.Timestamp { ns: now_ns })?
+    std.time.format_date(dt.date)
+}
+
+/// `2026-12-29` at a fixed zone offset in seconds, for code that must not read the clock.
+pub fn civil_date_at(ns: i64, offset_s: i64) -> str {
+    std.time.format_date(std.time.at_offset(std.time.Timestamp { ns }, offset_s).date)
+}
+
+/// `Tue 30 Dec` in local time.
+pub fn human_date(now_ns: i64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let dt = std.time.local(std.time.Timestamp { ns: now_ns })?
+    let wd = std.time.weekday_short(std.time.weekday(dt.date))
+    "${wd} ${dt.date.day.to_u64()} ${std.time.month_short(dt.date.month)}"
+}
+
+/// `18:41` in local time.
+pub fn clock_hm(now_ns: i64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let dt = std.time.local(std.time.Timestamp { ns: now_ns })?
+    let t = std.time.format_time(dt.time)
+    t[..5].clone()
+}
+
+/// `18:41:07` in local time.
+pub fn clock_hms(now_ns: i64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let dt = std.time.local(std.time.Timestamp { ns: now_ns })?
+    std.time.format_time(dt.time)
+}
+
+/// Number of characters in `s` (UTF-8 aware).
+pub fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xC0 { n += 1 }
+    }
+    n
+}
+
+priv fn nth_char_boundary(s: str, n: u64) -> u64 {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() {
+        if count == n { return i }
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xC0 { count += 1 }
+        i += 1
+    }
+    s.len()
+}
+
+/// The first `n` characters, with `…` when something was cut.
+pub fn truncate(s: str, n: u64) -> str {
+    if char_len(s) <= n { return s.clone() }
+    let cut = nth_char_boundary(s, n - 1)
+    let out = s[..cut].clone()
+    out.push("…")
+    out
+}
+
+/// `s` followed by spaces up to `n` characters.
+pub fn pad(s: str, n: u64) -> str {
+    let out = s.clone()
+    let l = char_len(s)
+    if l < n { out.push(std.text.repeat(" ", n - l)) }
+    out
+}
